@@ -30,6 +30,13 @@
 //!   Requires **both** the user's and the executor's authorization — collects
 //!   the fee and forwards the target call atomically: if either step fails, the
 //!   whole transaction (including the fee collection) reverts.
+//! - `forward_with_permit` — like `forward` but binds a 2D nonce
+//!   `(channel_key, nonce)` into the signed digest, enabling concurrent
+//!   sponsored transactions across distinct channels without head-of-line
+//!   blocking. Channel 0 is the default sequential channel for backward
+//!   compatibility.
+//! - `get_channel_nonce` — view entrypoint returning the current sequence for
+//!   a `(account, channel_key)` pair; returns `0` for unused channels.
 //! - `enable_fee_token` / `disable_fee_token` — manager-gated allowlist
 //!   management for which tokens `forward` accepts as a fee. The allowlist is
 //!   disabled (all tokens accepted) until the first token is enabled — see
@@ -46,7 +53,10 @@
 //! other authorization the account signs.
 #![no_std]
 
-use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env, Symbol, Val, Vec};
+use soroban_sdk::{
+    contract, contractimpl, contracterror, contracttype, panic_with_error, symbol_short, Address,
+    Env, Symbol, Val, Vec,
+};
 use stellar_access::access_control::{grant_role_no_auth, set_admin, AccessControl};
 use stellar_fee_abstraction::{
     collect_fee_and_invoke, set_allowed_fee_token, sweep_token, FeeAbstractionApproval,
@@ -55,6 +65,24 @@ use stellar_macros::only_role;
 
 const MANAGER_ROLE: Symbol = symbol_short!("manager");
 const EXECUTOR_ROLE: Symbol = symbol_short!("executor");
+
+/// Storage keys used by this contract.
+#[contracttype]
+pub enum FeeForwarderStorageKey {
+    /// Per-account, per-channel nonce. `(account, channel_key) -> sequence`.
+    ChannelNonce(Address, u64),
+}
+
+/// Errors returned by this contract.
+#[contracterror]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[repr(u32)]
+pub enum FeeForwarderError {
+    /// The provided nonce does not match the current channel nonce.
+    InvalidNonce = 1,
+    /// The channel nonce has reached u64::MAX and cannot be incremented.
+    NonceOverflow = 2,
+}
 
 #[contract]
 pub struct FeeForwarder;
@@ -122,6 +150,80 @@ impl FeeForwarder {
             &e.current_contract_address(),
             FeeAbstractionApproval::Lazy,
         )
+    }
+
+    /// Like `forward`, but binds a 2D nonce `(channel_key, nonce)` into the
+    /// signed permit so concurrent sponsored transactions across independent
+    /// channels can execute in any order without collision.
+    ///
+    /// A signature on channel 1 cannot be replayed on channel 2: the
+    /// `(channel_key, nonce)` pair is verified and atomically incremented
+    /// before the fee-and-forward step. Channel 0 is the default sequential
+    /// channel; existing callers that only need strict ordering should use
+    /// `forward` or pass `channel_key = 0`.
+    ///
+    /// # Errors
+    ///
+    /// * [`FeeForwarderError::InvalidNonce`] — `nonce` does not match the
+    ///   stored sequence for `(user, channel_key)`.
+    /// * [`FeeForwarderError::NonceOverflow`] — the channel nonce is already
+    ///   at `u64::MAX`.
+    /// * [`stellar_fee_abstraction::FeeAbstractionError::FeeTokenNotAllowed`]
+    ///   — `fee_token` is not on the allowlist.
+    /// * [`stellar_fee_abstraction::FeeAbstractionError::InvalidFeeBounds`] —
+    ///   `fee_amount <= 0` or exceeds `max_fee_amount`.
+    /// * [`stellar_access::access_control::AccessControlError::Unauthorized`]
+    ///   — `relayer` does not hold the `executor` role.
+    #[allow(clippy::too_many_arguments)]
+    #[only_role(relayer, "executor")]
+    pub fn forward_with_permit(
+        e: &Env,
+        fee_token: Address,
+        fee_amount: i128,
+        max_fee_amount: i128,
+        expiration_ledger: u32,
+        target_contract: Address,
+        target_fn: Symbol,
+        target_args: Vec<Val>,
+        user: Address,
+        relayer: Address,
+        channel_key: u64,
+        nonce: u64,
+    ) -> Val {
+        let storage_key = FeeForwarderStorageKey::ChannelNonce(user.clone(), channel_key);
+        let current: u64 =
+            e.storage().temporary().get(&storage_key).unwrap_or(0u64);
+
+        if nonce != current {
+            panic_with_error!(e, FeeForwarderError::InvalidNonce);
+        }
+
+        let next = current
+            .checked_add(1)
+            .unwrap_or_else(|| panic_with_error!(e, FeeForwarderError::NonceOverflow));
+
+        e.storage().temporary().set(&storage_key, &next);
+
+        collect_fee_and_invoke(
+            e,
+            &fee_token,
+            fee_amount,
+            max_fee_amount,
+            expiration_ledger,
+            &target_contract,
+            &target_fn,
+            &target_args,
+            &user,
+            &e.current_contract_address(),
+            FeeAbstractionApproval::Lazy,
+        )
+    }
+
+    /// Returns the current sequence number for `(account, channel_key)`.
+    /// Returns `0` for channels that have never been used.
+    pub fn get_channel_nonce(e: Env, account: Address, channel_key: u64) -> u64 {
+        let storage_key = FeeForwarderStorageKey::ChannelNonce(account, channel_key);
+        e.storage().temporary().get(&storage_key).unwrap_or(0u64)
     }
 
     /// Adds `token` to the fee-token allowlist. Manager-gated.

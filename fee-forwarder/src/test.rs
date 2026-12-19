@@ -614,3 +614,160 @@ fn constructor_grants_admin_manager_and_executor_roles() {
     assert!(s.fee_forwarder.has_role(&s.relayer, &Symbol::new(&e, "executor")).is_some());
     assert_eq!(s.fee_forwarder.get_admin(), Some(s.admin.clone()));
 }
+
+// ── 2D nonce channels ────────────────────────────────────────────────────────
+
+#[test]
+fn channel_nonce_starts_at_zero() {
+    let e = Env::default();
+    let s = setup(&e);
+
+    assert_eq!(s.fee_forwarder.get_channel_nonce(&s.user, &0u64), 0u64);
+    assert_eq!(s.fee_forwarder.get_channel_nonce(&s.user, &42u64), 0u64);
+    assert_eq!(s.fee_forwarder.get_channel_nonce(&Address::generate(&e), &0u64), 0u64);
+}
+
+#[test]
+fn forward_with_permit_increments_channel_nonce() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let s = setup(&e);
+
+    let fn_name = Symbol::new(&e, "greet");
+    let fn_args: Vec<Val> = vec![&e];
+    let current_ledger = e.ledger().sequence();
+
+    s.fee_forwarder.forward_with_permit(
+        &s.token.address,
+        &s.fee_amount,
+        &s.max_fee_amount,
+        &current_ledger,
+        &s.target.address,
+        &fn_name,
+        &fn_args,
+        &s.user,
+        &s.relayer,
+        &0u64,
+        &0u64,
+    );
+
+    assert_eq!(s.fee_forwarder.get_channel_nonce(&s.user, &0u64), 1u64);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #1)")]
+fn forward_with_permit_rejects_replayed_nonce() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let s = setup(&e);
+
+    let fn_name = Symbol::new(&e, "greet");
+    let fn_args: Vec<Val> = vec![&e];
+    let current_ledger = e.ledger().sequence();
+
+    // First call consumes nonce 0.
+    s.fee_forwarder.forward_with_permit(
+        &s.token.address,
+        &s.fee_amount,
+        &s.max_fee_amount,
+        &current_ledger,
+        &s.target.address,
+        &fn_name,
+        &fn_args,
+        &s.user,
+        &s.relayer,
+        &0u64,
+        &0u64,
+    );
+
+    // Replaying nonce 0 on the same channel must revert.
+    s.fee_forwarder.forward_with_permit(
+        &s.token.address,
+        &s.fee_amount,
+        &s.max_fee_amount,
+        &current_ledger,
+        &s.target.address,
+        &fn_name,
+        &fn_args,
+        &s.user,
+        &s.relayer,
+        &0u64,
+        &0u64,
+    );
+}
+
+#[test]
+fn forward_with_permit_different_channels_independent() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let s = setup(&e);
+
+    let fn_name = Symbol::new(&e, "greet");
+    let fn_args: Vec<Val> = vec![&e];
+    let current_ledger = e.ledger().sequence();
+
+    // Submit on channel 1 first.
+    s.fee_forwarder.forward_with_permit(
+        &s.token.address,
+        &s.fee_amount,
+        &s.max_fee_amount,
+        &current_ledger,
+        &s.target.address,
+        &fn_name,
+        &fn_args,
+        &s.user,
+        &s.relayer,
+        &1u64,
+        &0u64,
+    );
+
+    // Then submit on channel 0 — independent, also starts at nonce 0.
+    s.fee_forwarder.forward_with_permit(
+        &s.token.address,
+        &s.fee_amount,
+        &s.max_fee_amount,
+        &current_ledger,
+        &s.target.address,
+        &fn_name,
+        &fn_args,
+        &s.user,
+        &s.relayer,
+        &0u64,
+        &0u64,
+    );
+
+    assert_eq!(s.fee_forwarder.get_channel_nonce(&s.user, &0u64), 1u64);
+    assert_eq!(s.fee_forwarder.get_channel_nonce(&s.user, &1u64), 1u64);
+}
+
+#[test]
+fn channel_0_is_default_sequential_channel() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let s = setup(&e);
+
+    let fn_name = Symbol::new(&e, "greet");
+    let fn_args: Vec<Val> = vec![&e];
+    let current_ledger = e.ledger().sequence();
+
+    // Three sequential calls on channel 0; each uses the incremented nonce.
+    for expected_nonce in 0u64..3 {
+        assert_eq!(s.fee_forwarder.get_channel_nonce(&s.user, &0u64), expected_nonce);
+        s.fee_forwarder.forward_with_permit(
+            &s.token.address,
+            &s.fee_amount,
+            &s.max_fee_amount,
+            &current_ledger,
+            &s.target.address,
+            &fn_name,
+            &fn_args,
+            &s.user,
+            &s.relayer,
+            &0u64,
+            &expected_nonce,
+        );
+    }
+
+    // Channel 1 remains untouched.
+    assert_eq!(s.fee_forwarder.get_channel_nonce(&s.user, &1u64), 0u64);
+}
